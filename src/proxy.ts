@@ -19,68 +19,68 @@
  *   - Usage logging: log every request as JSON line to ~/.openclaw/blockrun/logs/
  */
 
+import { toClientEvmSigner } from "@x402/evm";
+import { registerExactEvmScheme } from "@x402/evm/exact/client";
+import { x402Client } from "@x402/fetch";
+import { stat as fsStat, mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { finished } from "node:stream";
 import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { mkdir, writeFile, readFile, stat as fsStat } from "node:fs/promises";
+import { finished } from "node:stream";
 import { createPublicClient, http } from "viem";
-import { base } from "viem/chains";
 import { privateKeyToAccount } from "viem/accounts";
-import { x402Client } from "@x402/fetch";
-import { createPayFetchWithPreAuth } from "./payment-preauth.js";
-import { registerExactEvmScheme } from "@x402/evm/exact/client";
-import { toClientEvmSigner } from "@x402/evm";
+import { base } from "viem/chains";
+import { resolvePaymentChain } from "./auth.js";
+import { BalanceMonitor } from "./balance.js";
+import { compressContext, shouldCompress, type NormalizedMessage } from "./compression/index.js";
+import { RequestDeduplicator } from "./dedup.js";
+import { logUsage, type UsageEntry } from "./logger.js";
 import {
-  route,
-  getFallbackChain,
-  getFallbackChainFiltered,
-  filterByToolCalling,
-  filterByVision,
-  calculateModelCost,
-  DEFAULT_ROUTING_CONFIG,
-  type RouterOptions,
-  type RoutingDecision,
-  type RoutingConfig,
-  type ModelPricing,
-  type Tier,
+    BLOCKRUN_MODELS,
+    getModelContextWindow,
+    isReasoningModel,
+    OPENCLAW_MODELS,
+    resolveModelAlias,
+    supportsToolCalling,
+    supportsVision,
+} from "./models.js";
+import { createPayFetchWithPreAuth } from "./payment-preauth.js";
+import { ResponseCache, type ResponseCacheConfig } from "./response-cache.js";
+import {
+    calculateModelCost,
+    DEFAULT_ROUTING_CONFIG,
+    filterByToolCalling,
+    filterByVision,
+    getFallbackChain,
+    getFallbackChainFiltered,
+    route,
+    type ModelPricing,
+    type RouterOptions,
+    type RoutingConfig,
+    type RoutingDecision,
+    type Tier,
 } from "./router/index.js";
 import { classifyByRules } from "./router/rules.js";
-import {
-  BLOCKRUN_MODELS,
-  OPENCLAW_MODELS,
-  resolveModelAlias,
-  getModelContextWindow,
-  isReasoningModel,
-  supportsToolCalling,
-  supportsVision,
-} from "./models.js";
-import { logUsage, type UsageEntry } from "./logger.js";
-import { getStats, clearStats } from "./stats.js";
-import { RequestDeduplicator } from "./dedup.js";
-import { ResponseCache, type ResponseCacheConfig } from "./response-cache.js";
-import { BalanceMonitor } from "./balance.js";
 import { SolanaBalanceMonitor } from "./solana-balance.js";
+import { clearStats, getStats } from "./stats.js";
 
 /** Union type for chain-agnostic balance monitoring */
 type AnyBalanceMonitor = BalanceMonitor | SolanaBalanceMonitor;
-import { resolvePaymentChain } from "./auth.js";
-import { compressContext, shouldCompress, type NormalizedMessage } from "./compression/index.js";
 // Error classes available for programmatic use but not used in proxy
 // (universal free fallback means we don't throw balance errors anymore)
 // import { InsufficientFundsError, EmptyWalletError } from "./errors.js";
-import { USER_AGENT, VERSION } from "./version.js";
-import {
-  SessionStore,
-  getSessionId,
-  deriveSessionId,
-  hashRequestContent,
-  type SessionConfig,
-} from "./session.js";
-import { checkForUpdates } from "./updater.js";
 import { PROXY_PORT } from "./config.js";
 import { SessionJournal } from "./journal.js";
+import {
+    deriveSessionId,
+    getSessionId,
+    hashRequestContent,
+    SessionStore,
+    type SessionConfig,
+} from "./session.js";
+import { checkForUpdates } from "./updater.js";
+import { USER_AGENT, VERSION } from "./version.js";
 
 const BLOCKRUN_API = "https://blockrun.ai/api";
 const BLOCKRUN_SOLANA_API = "https://sol.blockrun.ai/api";
@@ -1441,7 +1441,10 @@ export async function startProxy(options: ProxyOptions): Promise<ProxyHandle> {
 
     // --- Serve locally cached images (~/.openclaw/blockrun/images/) ---
     if (req.url?.startsWith("/images/") && req.method === "GET") {
-      const filename = req.url.slice("/images/".length).split("?")[0]!.replace(/[^a-zA-Z0-9._-]/g, "");
+      const filename = req.url
+        .slice("/images/".length)
+        .split("?")[0]!
+        .replace(/[^a-zA-Z0-9._-]/g, "");
       if (!filename) {
         res.writeHead(400);
         res.end("Bad request");
@@ -1452,9 +1455,18 @@ export async function startProxy(options: ProxyOptions): Promise<ProxyHandle> {
         const s = await fsStat(filePath);
         if (!s.isFile()) throw new Error("not a file");
         const ext = filename.split(".").pop()?.toLowerCase() ?? "png";
-        const mime: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif" };
+        const mime: Record<string, string> = {
+          png: "image/png",
+          jpg: "image/jpeg",
+          jpeg: "image/jpeg",
+          webp: "image/webp",
+          gif: "image/gif",
+        };
         const data = await readFile(filePath);
-        res.writeHead(200, { "Content-Type": mime[ext] ?? "application/octet-stream", "Content-Length": data.length });
+        res.writeHead(200, {
+          "Content-Type": mime[ext] ?? "application/octet-stream",
+          "Content-Length": data.length,
+        });
         res.end(data);
       } catch {
         res.writeHead(404, { "Content-Type": "application/json" });
@@ -1483,7 +1495,9 @@ export async function startProxy(options: ProxyOptions): Promise<ProxyHandle> {
           return;
         }
         let result: { created?: number; data?: Array<{ url?: string; revised_prompt?: string }> };
-        try { result = JSON.parse(text); } catch {
+        try {
+          result = JSON.parse(text);
+        } catch {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(text);
           return;
@@ -1533,6 +1547,264 @@ export async function startProxy(options: ProxyOptions): Promise<ProxyHandle> {
           );
         }
       }
+      return;
+    }
+
+    // --- Serve Web UI at / and /ui ---
+    if (req.url === "/" || req.url === "/ui" || req.url === "/ui/") {
+      const walletAddress = account.address;
+      const solanaAddr = solanaAddress ?? "N/A";
+      const html = `<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ClawRouter Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f1117; --card: #1a1d27; --border: #2a2d3a; --accent: #7c6af7;
+      --accent2: #4ade80; --text: #e2e8f0; --muted: #64748b; --danger: #f87171;
+      --warn: #fb923c; --font: 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: var(--font); min-height: 100vh; }
+    header { background: var(--card); border-bottom: 1px solid var(--border); padding: 16px 32px;
+      display: flex; align-items: center; justify-content: space-between; }
+    .logo { font-size: 20px; font-weight: 700; letter-spacing: -0.5px; }
+    .logo span { color: var(--accent); }
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent2);
+      display: inline-block; margin-right: 8px; animation: pulse 2s infinite; }
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.4} }
+    .badge { font-size: 12px; color: var(--accent2); background: rgba(74,222,128,.12);
+      padding: 4px 10px; border-radius: 20px; border: 1px solid rgba(74,222,128,.25); }
+    main { max-width: 1100px; margin: 0 auto; padding: 32px 24px; }
+    h2 { font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase;
+      letter-spacing: .8px; margin-bottom: 16px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 16px; margin-bottom: 32px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 20px 24px; }
+    .card .label { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+    .card .value { font-size: 28px; font-weight: 700; }
+    .card .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .value.green { color: var(--accent2); }
+    .value.purple { color: var(--accent); }
+    .mono { font-family: 'SF Mono', 'Fira Code', monospace; font-size: 13px; word-break: break-all; }
+    .wallet-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 20px 24px; margin-bottom: 32px; }
+    .wallet-row { display: flex; justify-content: space-between; align-items: center;
+      padding: 10px 0; border-bottom: 1px solid var(--border); }
+    .wallet-row:last-child { border-bottom: none; }
+    .wallet-row .k { color: var(--muted); font-size: 13px; }
+    .wallet-row .v { font-size: 13px; font-family: 'SF Mono', monospace; }
+    .copy-btn { background: none; border: 1px solid var(--border); color: var(--muted);
+      font-size: 11px; padding: 3px 8px; border-radius: 6px; cursor: pointer; margin-left: 10px; }
+    .copy-btn:hover { color: var(--text); border-color: var(--accent); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    thead th { text-align: left; padding: 8px 12px; color: var(--muted);
+      font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .5px; }
+    tbody tr { border-top: 1px solid var(--border); }
+    tbody tr:hover { background: rgba(124,106,247,.05); }
+    tbody td { padding: 10px 12px; }
+    .tier-badge { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 4px; font-weight: 600; }
+    .t-SIMPLE { background: rgba(74,222,128,.15); color: #4ade80; }
+    .t-MEDIUM { background: rgba(251,191,36,.15); color: #fbbf24; }
+    .t-COMPLEX { background: rgba(124,106,247,.15); color: #7c6af7; }
+    .t-REASONING { background: rgba(248,113,113,.15); color: #f87171; }
+    .t-DIRECT { background: rgba(148,163,184,.15); color: #94a3b8; }
+    .t-UNKNOWN { background: rgba(100,116,139,.15); color: #64748b; }
+    .bar-wrap { background: #0f1117; border-radius: 4px; height: 6px; width: 100%; overflow: hidden; }
+    .bar { height: 100%; border-radius: 4px; background: var(--accent); }
+    .section { background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 20px 24px; margin-bottom: 24px; }
+    .api-block { background: #0f1117; border: 1px solid var(--border); border-radius: 8px;
+      padding: 16px; font-family: 'SF Mono', monospace; font-size: 12px; line-height: 1.8;
+      color: #94a3b8; overflow-x: auto; }
+    .api-block .cm { color: #4ade80; }
+    .api-block .kw { color: #7c6af7; }
+    .api-block .str { color: #fb923c; }
+    .refresh-btn { background: rgba(124,106,247,.15); border: 1px solid rgba(124,106,247,.3);
+      color: var(--accent); font-size: 12px; padding: 6px 14px; border-radius: 8px;
+      cursor: pointer; float: right; margin-top: -4px; }
+    .refresh-btn:hover { background: rgba(124,106,247,.25); }
+    #last-update { font-size: 11px; color: var(--muted); margin-top: 8px; }
+    footer { text-align: center; padding: 32px; color: var(--muted); font-size: 12px; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .empty { text-align: center; padding: 40px; color: var(--muted); }
+  </style>
+</head>
+<body>
+<header>
+  <div class="logo">Claw<span>Router</span></div>
+  <div><span class="status-dot"></span><span class="badge" id="version-badge">v${VERSION} · online</span></div>
+</header>
+<main>
+  <div style="margin-bottom:24px">
+    <h2>总览</h2>
+    <div class="grid" id="stat-cards">
+      <div class="card"><div class="label">总请求数</div><div class="value purple" id="c-req">—</div></div>
+      <div class="card"><div class="label">总花费</div><div class="value" id="c-cost">—</div><div class="sub" id="c-baseline"></div></div>
+      <div class="card"><div class="label">节省费用</div><div class="value green" id="c-saved">—</div><div class="sub" id="c-saved-pct"></div></div>
+      <div class="card"><div class="label">平均延迟</div><div class="value" id="c-latency">—</div></div>
+      <div class="card"><div class="label">钱包余额</div><div class="value green" id="c-balance">—</div><div class="sub" id="c-chain"></div></div>
+    </div>
+  </div>
+
+  <h2>钱包信息</h2>
+  <div class="wallet-card">
+    <div class="wallet-row">
+      <span class="k">EVM 地址 (Base)</span>
+      <span class="v"><span id="w-evm" class="mono">${walletAddress}</span>
+        <button class="copy-btn" onclick="copy('${walletAddress}')">复制</button>
+      </span>
+    </div>
+    <div class="wallet-row">
+      <span class="k">Solana 地址</span>
+      <span class="v"><span class="mono">${solanaAddr}</span>
+        ${solanaAddr !== "N/A" ? `<button class="copy-btn" onclick="copy('${solanaAddr}')">复制</button>` : ""}
+      </span>
+    </div>
+    <div class="wallet-row">
+      <span class="k">当前余额</span>
+      <span class="v" id="w-balance">加载中...</span>
+    </div>
+  </div>
+
+  <h2>按 Tier 路由分布 <button class="refresh-btn" onclick="load()">刷新</button></h2>
+  <div class="section" id="tier-table">
+    <div class="empty">加载中...</div>
+  </div>
+
+  <h2>Top 模型</h2>
+  <div class="section" id="model-table">
+    <div class="empty">加载中...</div>
+  </div>
+
+  <h2>每日用量（最近 7 天）</h2>
+  <div class="section" id="daily-table">
+    <div class="empty">加载中...</div>
+  </div>
+
+  <h2>接入方式</h2>
+  <div class="section">
+    <div class="api-block">
+      <span class="cm"># Base URL</span><br>
+      http://127.0.0.1:${listenPort}/v1<br><br>
+      <span class="cm"># curl 示例</span><br>
+      curl http://127.0.0.1:${listenPort}/v1/chat/completions \\<br>
+      &nbsp;&nbsp;-H <span class="str">"Content-Type: application/json"</span> \\<br>
+      &nbsp;&nbsp;-d <span class="str">'{"model":"auto","messages":[{"role":"user","content":"hi"}]}'</span><br><br>
+      <span class="cm"># Python / OpenAI SDK</span><br>
+      <span class="kw">from</span> openai <span class="kw">import</span> OpenAI<br>
+      client = OpenAI(base_url=<span class="str">"http://127.0.0.1:${listenPort}/v1"</span>, api_key=<span class="str">"sk-1"</span>)<br>
+      resp = client.chat.completions.create(model=<span class="str">"auto"</span>, messages=[...])<br>
+    </div>
+  </div>
+  <div id="last-update"></div>
+</main>
+<footer>ClawRouter by <a href="https://blockrun.ai" target="_blank">BlockRun</a> · <a href="http://127.0.0.1:${listenPort}/health" target="_blank">/health</a> · <a href="http://127.0.0.1:${listenPort}/stats" target="_blank">/stats (JSON)</a></footer>
+
+<script>
+function copy(t) {
+  navigator.clipboard.writeText(t).then(() => { alert('已复制！'); });
+}
+
+async function load() {
+  try {
+    const [health, stats] = await Promise.all([
+      fetch('/health?full=true').then(r => r.json()),
+      fetch('/stats?days=7').then(r => r.json()),
+    ]);
+
+    // Balance
+    const bal = health.balance != null ? '$' + Number(health.balance).toFixed(4) : '$0.0000';
+    document.getElementById('c-balance').textContent = bal;
+    document.getElementById('c-balance').className = 'value ' + (health.isEmpty ? 'danger' : 'green');
+    document.getElementById('c-chain').textContent = health.paymentChain ?? '';
+    document.getElementById('w-balance').textContent = bal;
+
+    // Summary
+    document.getElementById('c-req').textContent = stats.totalRequests ?? '0';
+    document.getElementById('c-cost').textContent = '$' + (stats.totalCost ?? 0).toFixed(4);
+    document.getElementById('c-baseline').textContent = '基准 $' + (stats.totalBaselineCost ?? 0).toFixed(4);
+    document.getElementById('c-saved').textContent = '$' + (stats.totalSavings ?? 0).toFixed(4);
+    document.getElementById('c-saved-pct').textContent = (stats.savingsPercentage ?? 0).toFixed(1) + '% 节省';
+    document.getElementById('c-latency').textContent = (stats.avgLatencyMs ?? 0).toFixed(0) + ' ms';
+
+    // Tier table
+    const tiers = stats.byTier ?? {};
+    const tierKeys = Object.keys(tiers);
+    if (tierKeys.length === 0) {
+      document.getElementById('tier-table').innerHTML = '<div class="empty">暂无数据</div>';
+    } else {
+      let rows = tierKeys.sort().map(t => {
+        const d = tiers[t];
+        return \`<tr>
+          <td><span class="tier-badge t-\${t}">\${t}</span></td>
+          <td>\${d.count}</td>
+          <td>\${d.percentage.toFixed(1)}%</td>
+          <td><div class="bar-wrap"><div class="bar" style="width:\${d.percentage}%"></div></div></td>
+          <td>$\${d.cost.toFixed(4)}</td>
+        </tr>\`;
+      }).join('');
+      document.getElementById('tier-table').innerHTML = \`<table>
+        <thead><tr><th>Tier</th><th>请求数</th><th>占比</th><th>分布</th><th>花费</th></tr></thead>
+        <tbody>\${rows}</tbody></table>\`;
+    }
+
+    // Model table
+    const models = stats.byModel ?? {};
+    const modelKeys = Object.keys(models).sort((a,b) => models[b].count - models[a].count).slice(0,10);
+    if (modelKeys.length === 0) {
+      document.getElementById('model-table').innerHTML = '<div class="empty">暂无数据</div>';
+    } else {
+      let rows = modelKeys.map(m => {
+        const d = models[m];
+        return \`<tr>
+          <td class="mono">\${m}</td>
+          <td>\${d.count}</td>
+          <td>\${d.percentage.toFixed(1)}%</td>
+          <td>$\${d.cost.toFixed(4)}</td>
+        </tr>\`;
+      }).join('');
+      document.getElementById('model-table').innerHTML = \`<table>
+        <thead><tr><th>模型</th><th>请求数</th><th>占比</th><th>花费</th></tr></thead>
+        <tbody>\${rows}</tbody></table>\`;
+    }
+
+    // Daily table
+    const daily = stats.dailyBreakdown ?? [];
+    if (daily.length === 0) {
+      document.getElementById('daily-table').innerHTML = '<div class="empty">暂无数据</div>';
+    } else {
+      let rows = daily.slice(-7).reverse().map(d => {
+        const saved = (d.totalBaselineCost - d.totalCost);
+        return \`<tr>
+          <td>\${d.date}</td>
+          <td>\${d.totalRequests}</td>
+          <td>$\${d.totalCost.toFixed(4)}</td>
+          <td class="green">$\${saved.toFixed(4)}</td>
+          <td>\${d.avgLatencyMs.toFixed(0)} ms</td>
+        </tr>\`;
+      }).join('');
+      document.getElementById('daily-table').innerHTML = \`<table>
+        <thead><tr><th>日期</th><th>请求数</th><th>花费</th><th>节省</th><th>平均延迟</th></tr></thead>
+        <tbody>\${rows}</tbody></table>\`;
+    }
+
+    document.getElementById('last-update').textContent = '最后更新: ' + new Date().toLocaleTimeString();
+  } catch(e) {
+    console.error('Failed to load stats', e);
+  }
+}
+
+load();
+setInterval(load, 30000);
+</script>
+</body>
+</html>`;
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(html);
       return;
     }
 

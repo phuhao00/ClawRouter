@@ -23,19 +23,19 @@
  * @openclaw-security env-access=BLOCKRUN_WALLET_KEY purpose=x402-payment-signing
  */
 
-import { writeFile, mkdir } from "node:fs/promises";
-import { readTextFile } from "./fs-read.js";
-import { join } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
+import { join } from "node:path";
 import { privateKeyToAccount } from "viem/accounts";
-import type { ProviderAuthMethod, ProviderAuthContext, ProviderAuthResult } from "./types.js";
+import { readTextFile } from "./fs-read.js";
+import type { ProviderAuthContext, ProviderAuthMethod, ProviderAuthResult } from "./types.js";
 import {
-  generateWalletMnemonic,
-  isValidMnemonic,
-  deriveSolanaKeyBytes,
-  deriveSolanaKeyBytesLegacy,
-  deriveAllKeys,
-  getSolanaAddress,
+    deriveAllKeys,
+    deriveSolanaKeyBytes,
+    deriveSolanaKeyBytesLegacy,
+    generateWalletMnemonic,
+    getSolanaAddress,
+    isValidMnemonic,
 } from "./wallet.js";
 
 const WALLET_DIR = join(homedir(), ".openclaw", "blockrun");
@@ -44,7 +44,7 @@ const MNEMONIC_FILE = join(WALLET_DIR, "mnemonic");
 const CHAIN_FILE = join(WALLET_DIR, "payment-chain");
 
 // Export for use by wallet command and index.ts
-export { WALLET_FILE, MNEMONIC_FILE, CHAIN_FILE };
+export { CHAIN_FILE, MNEMONIC_FILE, WALLET_FILE };
 
 /**
  * Try to load a previously auto-generated wallet key from disk.
@@ -151,11 +151,41 @@ async function generateAndSaveWallet(): Promise<{
   // Create directory
   await mkdir(WALLET_DIR, { recursive: true });
 
-  // Write wallet key file (EVM private key)
-  await writeFile(WALLET_FILE, derived.evmPrivateKey + "\n", { mode: 0o600 });
+  // Write wallet key file using 'wx' (exclusive-create) to handle concurrent
+  // processes racing to generate the first wallet. Only one wins; the rest
+  // detect EEXIST and load the winning process's key instead.
+  try {
+    await writeFile(WALLET_FILE, derived.evmPrivateKey + "\n", { mode: 0o600, flag: "wx" });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+      // Another concurrent process already created the wallet — use theirs.
+      // Poll briefly for the mnemonic file, which the winner may still be writing.
+      const existingKey = (await readTextFile(WALLET_FILE)).trim();
+      const existingAccount = privateKeyToAccount(existingKey as `0x${string}`);
+      let existingMnemonic: string | undefined;
+      for (let i = 0; i < 20; i++) {
+        existingMnemonic = await loadMnemonic();
+        if (existingMnemonic) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      if (!existingMnemonic) {
+        throw new Error(
+          "Concurrent wallet creation race: mnemonic not available after waiting 500ms",
+        );
+      }
+      const solanaKeyBytes = deriveSolanaKeyBytes(existingMnemonic);
+      return {
+        key: existingKey,
+        address: existingAccount.address,
+        mnemonic: existingMnemonic,
+        solanaPrivateKeyBytes: solanaKeyBytes,
+      };
+    }
+    throw err;
+  }
 
-  // Write mnemonic file
-  await writeFile(MNEMONIC_FILE, mnemonic + "\n", { mode: 0o600 });
+  // Write mnemonic file (use 'wx' to guard against concurrent writes)
+  await writeFile(MNEMONIC_FILE, mnemonic + "\n", { mode: 0o600, flag: "wx" });
 
   // CRITICAL: Verify the file was actually written
   try {
